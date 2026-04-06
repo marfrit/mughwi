@@ -185,12 +185,20 @@ static void uhid_poll(void) {
     while (read(uhid_fd, &ev, sizeof(ev)) > 0) {
         if (ev.type == UHID_OUTPUT) {
 #ifdef RAW_ENABLE
-            // Vial GUI sends 33 bytes (report ID 0 + 32 data bytes)
-            // UHID strips the report ID, so we get the raw 32 bytes
+            // UHID_OUTPUT: kernel may or may not include report ID as first byte.
+            // If size is 33 and first byte is 0x00, strip the report ID.
+            // If size is 32, use data as-is (no report ID present).
+            uint8_t *payload = ev.u.output.data;
+            uint16_t len = ev.u.output.size;
+            fprintf(stderr, "qapla: uhid output: size=%d first=%02x %02x %02x\n",
+                    len, payload[0], payload[1], len > 2 ? payload[2] : 0);
+            if (len == 33 && payload[0] == 0x00) {
+                payload++;  // skip report ID byte
+                len--;
+            }
             uint8_t buf[32];
-            uint8_t len = ev.u.output.size;
             if (len > 32) len = 32;
-            memcpy(buf, ev.u.output.data, len);
+            memcpy(buf, payload, len);
             raw_hid_receive(buf, len);
 #endif
         }
