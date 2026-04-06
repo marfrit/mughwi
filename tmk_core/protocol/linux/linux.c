@@ -84,13 +84,18 @@ static const uint8_t evdev_to_hid[256] = {
 };
 
 // ---- Evdev state ----
-static int evdev_fd = -1;
+// Support multiple evdev devices for keyboards with multiple interfaces
+// (e.g. AMIRA USB keyboard exposes event1 and event8 as identical
+// keyboard interfaces — keystrokes may come from either one)
+#define EVDEV_MAX_DEVICES 8
+static int evdev_fds[EVDEV_MAX_DEVICES];
+static int evdev_count = 0;
 
 // Track raw key states from evdev (for the custom matrix to read)
 #define EVDEV_KEY_MAX 256
 static uint8_t evdev_key_state[EVDEV_KEY_MAX];
 
-int qapla_evdev_fd(void) { return evdev_fd; }
+int qapla_evdev_fd(void) { return evdev_count > 0 ? evdev_fds[0] : -1; }
 
 uint8_t qapla_hid_for_evdev(uint16_t code) {
     if (code >= EVDEV_KEY_MAX) return 0;
@@ -180,21 +185,12 @@ static void uhid_poll(void) {
     while (read(uhid_fd, &ev, sizeof(ev)) > 0) {
         if (ev.type == UHID_OUTPUT) {
 #ifdef RAW_ENABLE
-            // UHID delivers raw payload without report ID (our HID descriptor
-            // has no report IDs). Vial GUI writes 32 bytes directly via hidraw.
-            // NOTE: Some userspace tools prepend a 0x00 report ID byte even
-            // when the descriptor doesn't use report IDs. UHID may or may not
-            // strip it depending on kernel version. We handle both cases.
+            // Vial GUI sends 33 bytes (report ID 0 + 32 data bytes)
+            // UHID strips the report ID, so we get the raw 32 bytes
             uint8_t buf[32];
-            uint8_t *src = ev.u.output.data;
-            uint16_t len = ev.u.output.size;
-
-            if (len == 33 && src[0] == 0x00) {
-                src++;
-                len--;
-            }
+            uint8_t len = ev.u.output.size;
             if (len > 32) len = 32;
-            memcpy(buf, src, len);
+            memcpy(buf, ev.u.output.data, len);
             raw_hid_receive(buf, len);
 #endif
         }
@@ -372,44 +368,71 @@ static host_driver_t linux_driver = {
 
 static char *evdev_device = NULL;
 
-static int open_evdev(void) {
-    const char *path = evdev_device;
-    if (!path) path = getenv("QAPLA_EVDEV");
+static int grab_one_evdev(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
 
-    if (path) {
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd >= 0) {
-            // Grab the device so original events don't pass through
-            if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-                fprintf(stderr, "qapla: warning: could not grab %s: %s\n", path, strerror(errno));
+    char name[256] = "Unknown";
+    ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+
+    // Skip our own uinput device
+    if (strstr(name, "QAP'LA")) { close(fd); return -1; }
+
+    if (ioctl(fd, EVIOCGRAB, 1) < 0) {
+        fprintf(stderr, "qapla: warning: could not grab %s: %s\n", path, strerror(errno));
+    }
+    fprintf(stderr, "qapla: grabbed input device: %s (%s)\n", name, path);
+    return fd;
+}
+
+static bool evdev_is_keyboard(int fd) {
+    unsigned long evbits[2] = {0};
+    ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits);
+    if (!(evbits[0] & (1 << EV_KEY))) return false;
+
+    unsigned long keybits[8] = {0};
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
+    // Check for KEY_A (30)
+    return (keybits[30 / (sizeof(long) * 8)] & (1UL << (30 % (sizeof(long) * 8)))) != 0;
+}
+
+static void open_evdev(void) {
+    evdev_count = 0;
+    const char *env_path = evdev_device;
+    if (!env_path) env_path = getenv("QAPLA_EVDEV");
+
+    // Explicit device(s): QAPLA_EVDEV can be comma-separated
+    // e.g. QAPLA_EVDEV=/dev/input/event1,/dev/input/event8
+    if (env_path) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", env_path);
+        char *tok = strtok(buf, ",");
+        while (tok && evdev_count < EVDEV_MAX_DEVICES) {
+            // Trim whitespace
+            while (*tok == ' ') tok++;
+            int fd = grab_one_evdev(tok);
+            if (fd >= 0) {
+                evdev_fds[evdev_count++] = fd;
             }
-            char name[256] = "Unknown";
-            ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-            fprintf(stderr, "qapla: grabbed input device: %s (%s)\n", name, path);
-            return fd;
+            tok = strtok(NULL, ",");
         }
-        fprintf(stderr, "qapla: could not open %s: %s\n", path, strerror(errno));
-        return -1;
+        if (evdev_count == 0) {
+            fprintf(stderr, "qapla: could not open any device from QAPLA_EVDEV=%s\n", env_path);
+        }
+        return;
     }
 
-    // Auto-detect: find first keyboard with KEY_A capability
-    for (int i = 0; i < 32; i++) {
+    // Auto-detect: grab ALL keyboards with KEY_A capability
+    // Some keyboards (e.g. AMIRA) expose multiple evdev interfaces
+    // where keystrokes may arrive on any of them.
+    fprintf(stderr, "qapla: scanning for keyboard devices...\n");
+    for (int i = 0; i < 32 && evdev_count < EVDEV_MAX_DEVICES; i++) {
         char dev_path[64];
         snprintf(dev_path, sizeof(dev_path), "/dev/input/event%d", i);
         int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
         if (fd < 0) continue;
 
-        unsigned long evbits[2] = {0};
-        ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits);
-        if (!(evbits[0] & (1 << EV_KEY))) { close(fd); continue; }
-
-        unsigned long keybits[8] = {0};
-        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
-        // Check for KEY_A (30) — bit 30 in the bitmap
-        if (!(keybits[30 / (sizeof(long) * 8)] & (1UL << (30 % (sizeof(long) * 8))))) {
-            close(fd);
-            continue;
-        }
+        if (!evdev_is_keyboard(fd)) { close(fd); continue; }
 
         char name[256] = "Unknown";
         ioctl(fd, EVIOCGNAME(sizeof(name)), name);
@@ -419,13 +442,18 @@ static int open_evdev(void) {
 
         if (ioctl(fd, EVIOCGRAB, 1) < 0) {
             fprintf(stderr, "qapla: warning: could not grab %s\n", dev_path);
+            close(fd);
+            continue;
         }
-        fprintf(stderr, "qapla: auto-detected keyboard: %s (%s)\n", name, dev_path);
-        return fd;
+        fprintf(stderr, "qapla: grabbed keyboard: %s (%s)\n", name, dev_path);
+        evdev_fds[evdev_count++] = fd;
     }
 
-    fprintf(stderr, "qapla: no keyboard device found. Set QAPLA_EVDEV=/dev/input/eventN\n");
-    return -1;
+    if (evdev_count == 0) {
+        fprintf(stderr, "qapla: no keyboard device found. Set QAPLA_EVDEV=/dev/input/eventN\n");
+    } else {
+        fprintf(stderr, "qapla: grabbed %d keyboard device(s)\n", evdev_count);
+    }
 }
 
 // ---- Uinput setup ----
@@ -482,8 +510,8 @@ void protocol_setup(void) {
 
 void protocol_pre_init(void) {
     uinput_fd = open_uinput();
-    evdev_fd  = open_evdev();
-    if (evdev_fd < 0) {
+    open_evdev();
+    if (evdev_count == 0) {
         fprintf(stderr, "qapla: running without input device (output-only mode)\n");
     }
 #ifdef RAW_ENABLE
@@ -499,9 +527,9 @@ void protocol_post_init(void) {
 void protocol_pre_task(void) {
     if (!qapla_running()) {
         // Clean up and exit
-        if (evdev_fd >= 0) {
-            ioctl(evdev_fd, EVIOCGRAB, 0); // ungrab
-            close(evdev_fd);
+        for (int i = 0; i < evdev_count; i++) {
+            ioctl(evdev_fds[i], EVIOCGRAB, 0); // ungrab
+            close(evdev_fds[i]);
         }
         if (uinput_fd >= 0) {
             ioctl(uinput_fd, UI_DEV_DESTROY);
@@ -522,14 +550,14 @@ void protocol_pre_task(void) {
     uhid_poll();
 #endif
 
-    // Read all pending evdev events
-    if (evdev_fd < 0) return;
-
-    struct input_event ev;
-    while (read(evdev_fd, &ev, sizeof(ev)) == sizeof(ev)) {
-        if (ev.type == EV_KEY && ev.code < EVDEV_KEY_MAX) {
-            // value: 0=release, 1=press, 2=repeat (treat repeat as held)
-            evdev_key_state[ev.code] = (ev.value > 0) ? 1 : 0;
+    // Read all pending evdev events from all grabbed devices
+    for (int d = 0; d < evdev_count; d++) {
+        struct input_event ev;
+        while (read(evdev_fds[d], &ev, sizeof(ev)) == sizeof(ev)) {
+            if (ev.type == EV_KEY && ev.code < EVDEV_KEY_MAX) {
+                // value: 0=release, 1=press, 2=repeat (treat repeat as held)
+                evdev_key_state[ev.code] = (ev.value > 0) ? 1 : 0;
+            }
         }
     }
 }
